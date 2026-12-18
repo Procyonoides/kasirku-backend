@@ -1,4 +1,5 @@
-const Transaction = require('../../models/transaction/Transaction');
+const Transaction = require('../../models/transaction/Transaction');
+const { parsePaging } = require('../../utils/paging');
 const Product = require('../../models/product/Product');
 const Customer = require('../../models/customer/Customer');
 const DebtPayment = require('../../models/customer/DebtPayment');
@@ -78,7 +79,8 @@ const buildDebtSummary = async (query) => {
 
 exports.getAll = async (req, res, next) => {
   try {
-    const { page = 1, limit = 20, startDate, endDate, status, paymentMethod, product, category, search, sort } = req.query;
+    const { startDate, endDate, status, paymentMethod, product, category, search, sort } = req.query;
+    const { page, limit, skip } = parsePaging(req.query);
     const query = {};
 
     if (status) query.status = status;
@@ -119,8 +121,8 @@ exports.getAll = async (req, res, next) => {
       .populate('customer', 'name phone')
       .populate('cashier', 'name')
       .sort({ createdAt: sort === 'oldest' ? 1 : -1 })
-      .skip((page - 1) * limit)
-      .limit(Number(limit));
+      .skip(skip)
+      .limit(limit);
 
     // Sisa hutang per transaksi hutang di halaman ini
     const debtIds = transactions.filter(t => t.isDebt).map(t => t._id);
@@ -140,7 +142,7 @@ exports.getAll = async (req, res, next) => {
       return obj;
     });
 
-    const response = { success: true, data, pagination: { total, page: Number(page), pages: Math.ceil(total / limit) } };
+    const response = { success: true, data, pagination: { total, page, limit, pages: Math.ceil(total / limit) } };
     if (hasItemFilter) response.productSummary = await buildProductSummary(query, { productRegex, categoryProductIds });
     if (status === 'hutang') response.debtSummary = await buildDebtSummary(query);
 

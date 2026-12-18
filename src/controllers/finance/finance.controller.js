@@ -1,9 +1,11 @@
-const Finance = require('../../models/finance/Finance');
+const Finance = require('../../models/finance/Finance');
+const { parsePaging } = require('../../utils/paging');
 const { dateRange, startOfDay, endOfDay } = require('../../utils/reportFilters');
 
 exports.getAll = async (req, res, next) => {
   try {
-    const { page = 1, limit = 20, type, category, startDate, endDate } = req.query;
+    const { type, category, startDate, endDate } = req.query;
+    const { page, limit, skip } = parsePaging(req.query);
     const query = {};
     if (type) query.type = type;
     if (category) query.category = category;
@@ -17,10 +19,10 @@ exports.getAll = async (req, res, next) => {
     const records = await Finance.find(query)
       .populate('recordedBy', 'name')
       .sort({ date: -1 })
-      .skip((page - 1) * limit)
-      .limit(Number(limit));
+      .skip(skip)
+      .limit(limit);
 
-    res.json({ success: true, data: records, pagination: { total, page: Number(page), pages: Math.ceil(total / limit) } });
+    res.json({ success: true, data: records, pagination: { total, page, limit, pages: Math.ceil(total / limit) } });
   } catch (err) { next(err); }
 };
 

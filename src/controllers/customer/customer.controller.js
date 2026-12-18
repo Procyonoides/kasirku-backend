@@ -1,4 +1,5 @@
-const Customer = require('../../models/customer/Customer');
+const Customer = require('../../models/customer/Customer');
+const { parsePaging } = require('../../utils/paging');
 const Transaction = require('../../models/transaction/Transaction');
 const PointHistory = require('../../models/customer/PointHistory');
 const DebtPayment = require('../../models/customer/DebtPayment');
@@ -10,7 +11,8 @@ const escapeRegex = (str) => {
 
 exports.getAll = async (req, res, next) => {
   try {
-    const { search, page = 1, limit = 20 } = req.query;
+    const { search } = req.query;
+    const { page, limit, skip } = parsePaging(req.query);
     const query = { isActive: true };
     if (search) {
       const escapedSearch = escapeRegex(search);
@@ -21,8 +23,8 @@ exports.getAll = async (req, res, next) => {
     }
 
     const total = await Customer.countDocuments(query);
-    const customers = await Customer.find(query).sort('name').skip((page - 1) * limit).limit(Number(limit));
-    res.json({ success: true, data: customers, pagination: { total, page: Number(page), pages: Math.ceil(total / limit) } });
+    const customers = await Customer.find(query).sort('name').skip(skip).limit(limit);
+    res.json({ success: true, data: customers, pagination: { total, page, limit, pages: Math.ceil(total / limit) } });
   } catch (err) { next(err); }
 };
 

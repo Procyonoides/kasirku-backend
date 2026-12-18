@@ -1,4 +1,5 @@
-const Product = require('../../models/product/Product');
+const Product = require('../../models/product/Product');
+const { parsePaging } = require('../../utils/paging');
 const Transaction = require('../../models/transaction/Transaction');
 const StockMovement = require('../../models/stock/StockMovement');
 const mongoose = require('mongoose');
@@ -10,7 +11,8 @@ const escapeRegex = (str) => {
 
 exports.getAll = async (req, res, next) => {
   try {
-    const { page = 1, limit = 20, category, search, status, inStock } = req.query;
+    const { category, search, status, inStock } = req.query;
+    const { page, limit, skip } = parsePaging(req.query);
     const query = { isActive: true };
 
     if (category) query.category = category;
@@ -31,10 +33,10 @@ exports.getAll = async (req, res, next) => {
       .populate('category', 'name color')
       .populate('unit', 'name')
       .sort({ name: 1 })
-      .skip((page - 1) * limit)
-      .limit(Number(limit));
+      .skip(skip)
+      .limit(limit);
 
-    res.json({ success: true, data: products, pagination: { total, page: Number(page), limit: Number(limit), pages: Math.ceil(total / limit) } });
+    res.json({ success: true, data: products, pagination: { total, page, limit, pages: Math.ceil(total / limit) } });
   } catch (err) { next(err); }
 };
 
