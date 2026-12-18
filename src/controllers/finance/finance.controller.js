@@ -40,16 +40,25 @@ exports.getSummary = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
+// Field yang boleh diisi dari form. recordedBy dan transactionRef diatur sistem.
+const EDITABLE_FIELDS = ['type', 'category', 'amount', 'description', 'date', 'paymentMethod'];
+const pickEditable = (body) => {
+  const data = {};
+  EDITABLE_FIELDS.forEach(k => { if (body[k] !== undefined) data[k] = body[k]; });
+  return data;
+};
+
 exports.create = async (req, res, next) => {
   try {
-    const record = await Finance.create({ ...req.body, recordedBy: req.user._id });
+    const record = await Finance.create({ ...pickEditable(req.body), recordedBy: req.user._id });
     res.status(201).json({ success: true, data: record });
   } catch (err) { next(err); }
 };
 
 exports.update = async (req, res, next) => {
   try {
-    const record = await Finance.findByIdAndUpdate(req.params.id, req.body, { new: true });
+    const record = await Finance.findByIdAndUpdate(req.params.id, pickEditable(req.body), { returnDocument: 'after', runValidators: true });
+    if (!record) return res.status(404).json({ success: false, message: 'Catatan keuangan tidak ditemukan.' });
     res.json({ success: true, data: record });
   } catch (err) { next(err); }
 };
