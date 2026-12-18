@@ -86,8 +86,8 @@ exports.getAll = async (req, res, next) => {
     if (req.query.customer) query.customer = req.query.customer;
     if (startDate || endDate) {
       query.createdAt = {};
-      if (startDate) query.createdAt.$gte = new Date(startDate);
-      if (endDate) query.createdAt.$lte = new Date(new Date(endDate).setHours(23, 59, 59));
+      if (startDate) query.createdAt.$gte = startOfDay(startDate); // WIB
+      if (endDate) query.createdAt.$lte = endOfDay(endDate);
     }
 
     // Filter berdasarkan produk (nama/SKU) dan/atau kategori.
@@ -164,8 +164,7 @@ exports.getAll = async (req, res, next) => {
 
 exports.getToday = async (req, res, next) => {
   try {
-    const start = new Date(); start.setHours(0, 0, 0, 0);
-    const end = new Date(); end.setHours(23, 59, 59, 999);
+    const { start, end } = todayRange(); // WIB
 
     const transactions = await Transaction.find(settledBetween(start, end))
       .populate('customer', 'name').sort({ createdAt: -1 });

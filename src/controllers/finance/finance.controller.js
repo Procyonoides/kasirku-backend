@@ -1,4 +1,5 @@
 const Finance = require('../../models/finance/Finance');
+const { dateRange, startOfDay, endOfDay } = require('../../utils/reportFilters');
 
 exports.getAll = async (req, res, next) => {
   try {
@@ -8,8 +9,8 @@ exports.getAll = async (req, res, next) => {
     if (category) query.category = category;
     if (startDate || endDate) {
       query.date = {};
-      if (startDate) query.date.$gte = new Date(startDate);
-      if (endDate) query.date.$lte = new Date(new Date(endDate).setHours(23, 59, 59));
+      if (startDate) query.date.$gte = startOfDay(startDate);
+      if (endDate) query.date.$lte = endOfDay(endDate);
     }
 
     const total = await Finance.countDocuments(query);
@@ -26,8 +27,7 @@ exports.getAll = async (req, res, next) => {
 exports.getSummary = async (req, res, next) => {
   try {
     const { startDate, endDate } = req.query;
-    const start = startDate ? new Date(startDate) : new Date(new Date().setDate(1));
-    const end = endDate ? new Date(new Date(endDate).setHours(23, 59, 59)) : new Date();
+    const { start, end } = dateRange(startDate, endDate); // WIB, bukan UTC
 
     const summary = await Finance.aggregate([
       { $match: { date: { $gte: start, $lte: end } } },

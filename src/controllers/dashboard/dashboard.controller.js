@@ -1,39 +1,48 @@
 const Transaction = require('../../models/transaction/Transaction');
 const Product = require('../../models/product/Product');
 const Customer = require('../../models/customer/Customer');
-const { settledBetween, settledDate } = require('../../utils/reportFilters');
+const { settledBetween, settledDate, todayRange, startOfDay, todayKey, TIMEZONE } = require('../../utils/reportFilters');
 const { getCashIn } = require('../../utils/cashIn');
+
+// Ringkasan transaksi lunas dalam satu rentang, dihitung di database (tidak memuat semua transaksi ke memori).
+// Profit = total dibayar - pajak - modal barang (sudah memperhitungkan diskon, poin, dan biaya tambahan)
+const summarize = async (start, end) => {
+  const [row] = await Transaction.aggregate([
+    { $match: settledBetween(start, end) },
+    { $group: {
+      _id: null,
+      count: { $sum: 1 },
+      revenue: { $sum: '$grandTotal' },
+      profit: { $sum: { $subtract: [
+        { $subtract: ['$grandTotal', { $ifNull: ['$tax', 0] }] },
+        { $reduce: { input: '$items', initialValue: 0,
+          in: { $add: ['$$value', { $multiply: ['$$this.buyPrice', '$$this.qty'] }] } } }
+      ] } }
+    } }
+  ]);
+  return row || { count: 0, revenue: 0, profit: 0 };
+};
 
 exports.getStats = async (req, res, next) => {
   try {
-    const today = new Date(); today.setHours(0, 0, 0, 0);
-    const tomorrow = new Date(today); tomorrow.setDate(today.getDate() + 1);
-    const monthStart = new Date(today.getFullYear(), today.getMonth(), 1);
-    const endOfToday = new Date(tomorrow.getTime() - 1);
+    // Semua batas hari memakai WIB
+    const { start: today, end: endOfToday } = todayRange();
+    const monthStart = startOfDay(todayKey().slice(0, 8) + '01');
 
-    const [todayTx, monthTx, totalProducts, totalCustomers, debtors, lowStock] = await Promise.all([
-      Transaction.find(settledBetween(today, endOfToday)),
-      Transaction.find(settledBetween(monthStart, endOfToday)),
+    const [todaySum, monthSum, totalProducts, totalCustomers, debtors, lowStock] = await Promise.all([
+      summarize(today, endOfToday),
+      summarize(monthStart, endOfToday),
       Product.countDocuments({ isActive: true }),
       Customer.countDocuments({ isActive: true }),
-      Customer.countDocuments({ currentDebt: { $gt: 0 } }),
+      Customer.countDocuments({ isActive: true, currentDebt: { $gt: 0 } }),
       Product.countDocuments({ isActive: true, $expr: { $lte: ['$stock', '$minStock'] } })
     ]);
-
-    const todayRevenue = todayTx.reduce((s, t) => s + t.grandTotal, 0);
-    const monthRevenue = monthTx.reduce((s, t) => s + t.grandTotal, 0);
-    // Profit = total yang dibayar pelanggan - pajak - modal barang
-    // (sudah memperhitungkan diskon, diskon poin, dan biaya tambahan)
-    const todayProfit = todayTx.reduce((s, t) => {
-      const cogs = t.items.reduce((c, i) => c + (i.buyPrice * i.qty), 0);
-      return s + (t.grandTotal - (t.tax || 0) - cogs);
-    }, 0);
 
     res.json({
       success: true,
       data: {
-        today: { transactions: todayTx.length, revenue: todayRevenue, profit: todayProfit },
-        month: { transactions: monthTx.length, revenue: monthRevenue },
+        today: { transactions: todaySum.count, revenue: todaySum.revenue, profit: todaySum.profit },
+        month: { transactions: monthSum.count, revenue: monthSum.revenue },
         inventory: { total: totalProducts, lowStock },
         customers: { total: totalCustomers, debtors }
       }
@@ -47,9 +56,7 @@ exports.salesChart = async (req, res, next) => {
     let startDate;
 
     if (period === 'today') {
-      // Midnight WIB (UTC+7) = UTC-17:00 hari sebelumnya
-      startDate = new Date();
-      startDate.setUTCHours(startDate.getUTCHours() >= 17 ? 17 : -7, 0, 0, 0);
+      startDate = todayRange().start; // 00:00 WIB hari ini
 
       const sales = await Transaction.aggregate([
         { $match: settledBetween(startDate, new Date()) },
@@ -58,7 +65,7 @@ exports.salesChart = async (req, res, next) => {
             $dateToString: {
               format: '%H:%M:%S',
               date: settledDate,
-              timezone: 'Asia/Jakarta'
+              timezone: TIMEZONE
             }
           },
           revenue: { $sum: '$grandTotal' },
@@ -72,14 +79,12 @@ exports.salesChart = async (req, res, next) => {
 
     // 7 hari atau 30 hari
     const days = period === '30d' ? 30 : 7;
-    startDate = new Date();
-    startDate.setDate(startDate.getDate() - days);
-    startDate.setHours(0, 0, 0, 0);
+    startDate = new Date(todayRange().start.getTime() - days * 24 * 60 * 60 * 1000); // 00:00 WIB, N hari lalu
 
     const sales = await Transaction.aggregate([
       { $match: settledBetween(startDate, new Date()) },
       { $group: {
-        _id: { $dateToString: { format: '%Y-%m-%d', date: settledDate } },
+        _id: { $dateToString: { format: '%Y-%m-%d', date: settledDate, timezone: TIMEZONE } },
         revenue: { $sum: '$grandTotal' },
         count: { $sum: 1 }
       }},
@@ -103,15 +108,10 @@ exports.getRecent = async (req, res, next) => {
 
 exports.getDailyRecap = async (req, res, next) => {
   try {
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const tomorrow = new Date(today);
-    tomorrow.setDate(today.getDate() + 1);
+    const { start: today, end: endOfToday } = todayRange(); // WIB
 
     // Ambil semua transaksi hari ini
-    const transactions = await Transaction.find(
-      settledBetween(today, new Date(tomorrow.getTime() - 1))
-    ).populate('customer', 'name');
+    const transactions = await Transaction.find(settledBetween(today, endOfToday)).populate('customer', 'name');
 
     // Breakdown pembayaran
     const paymentBreakdown = {};
@@ -156,7 +156,7 @@ exports.getDailyRecap = async (req, res, next) => {
       .slice(0, 5);
 
     // Kas masuk hari ini (uang yang benar-benar diterima, termasuk uang muka & cicilan hutang)
-    const cashIn = await getCashIn(today, new Date(tomorrow.getTime() - 1));
+    const cashIn = await getCashIn(today, endOfToday);
     
     // Summary
     const totalRevenue = transactions.reduce((s, t) => s + t.grandTotal, 0);

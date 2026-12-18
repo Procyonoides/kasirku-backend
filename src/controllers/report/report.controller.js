@@ -1,19 +1,18 @@
 const Transaction = require('../../models/transaction/Transaction');
 const Finance = require('../../models/finance/Finance');
-const { settledBetween, settledDate } = require('../../utils/reportFilters');
+const { settledBetween, settledDate, dateRange, TIMEZONE } = require('../../utils/reportFilters');
 const { getCashInEntries, buildCashflow, dayKey, AUTO_CATEGORIES } = require('../../utils/cashIn');
 
 exports.salesReport = async (req, res, next) => {
   try {
     const { startDate, endDate, groupBy = 'day' } = req.query;
-    const start = startDate ? new Date(startDate) : new Date(new Date().setDate(1));
-    const end = endDate ? new Date(new Date(endDate).setHours(23, 59, 59)) : new Date();
+    const { start, end } = dateRange(startDate, endDate); // WIB, bukan UTC
     const format = groupBy === 'month' ? '%Y-%m' : '%Y-%m-%d';
 
     const data = await Transaction.aggregate([
       { $match: settledBetween(start, end) },
       { $group: {
-        _id: { $dateToString: { format, date: settledDate } },
+        _id: { $dateToString: { format, date: settledDate, timezone: TIMEZONE } },
         revenue: { $sum: '$grandTotal' },
         transactions: { $sum: 1 },
         items: { $sum: {
@@ -43,15 +42,22 @@ exports.salesReport = async (req, res, next) => {
 exports.profitLoss = async (req, res, next) => {
   try {
     const { startDate, endDate } = req.query;
-    const start = startDate ? new Date(startDate) : new Date(new Date().setDate(1));
-    const end = endDate ? new Date(new Date(endDate).setHours(23, 59, 59)) : new Date();
+    const { start, end } = dateRange(startDate, endDate); // WIB, bukan UTC
+
+    // Kategori Keuangan yang BUKAN bagian laba rugi:
+    // - pembelian_stok: biaya barang sudah masuk lewat HPP saat barang terjual (kalau dihitung lagi = dobel)
+    // - modal, pinjaman: uang masuk, tapi bukan pendapatan usaha
+    // - penjualan, piutang_masuk: sudah dihitung otomatis dari transaksi kasir
+    const EXCLUDED_EXPENSE = ['pembelian_stok'];
+    const EXCLUDED_INCOME = ['modal', 'pinjaman', ...AUTO_CATEGORIES];
 
     const [salesData, expenses, income] = await Promise.all([
       Transaction.aggregate([
         { $match: settledBetween(start, end) },
         { $group: {
           _id: null,
-          totalRevenue: { $sum: '$grandTotal' },
+          totalSales: { $sum: '$grandTotal' },
+          totalTax: { $sum: { $ifNull: ['$tax', 0] } },
           totalCOGS: { $sum: {
             $reduce: { input: '$items', initialValue: 0,
               in: { $add: ['$$value', { $multiply: ['$$this.buyPrice', '$$this.qty'] }] }
@@ -60,31 +66,32 @@ exports.profitLoss = async (req, res, next) => {
         }}
       ]),
       Finance.aggregate([
-        { $match: { type: 'pengeluaran', date: { $gte: start, $lte: end } } },
+        { $match: { type: 'pengeluaran', category: { $nin: EXCLUDED_EXPENSE }, date: { $gte: start, $lte: end } } },
         { $group: { _id: '$category', total: { $sum: '$amount' } } }
       ]),
       Finance.aggregate([
-        { $match: { type: 'pemasukan', date: { $gte: start, $lte: end } } },
+        { $match: { type: 'pemasukan', category: { $nin: EXCLUDED_INCOME }, date: { $gte: start, $lte: end } } },
         { $group: { _id: '$category', total: { $sum: '$amount' } } }
       ])
     ]);
 
-    const revenue = salesData[0]?.totalRevenue || 0;
+    // Pajak yang dipungut bukan milik toko, jadi tidak dihitung sebagai pendapatan (sama seperti Dashboard)
+    const tax = salesData[0]?.totalTax || 0;
+    const revenue = (salesData[0]?.totalSales || 0) - tax;
     const cogs = salesData[0]?.totalCOGS || 0;
     const grossProfit = revenue - cogs;
     const totalExpenses = expenses.reduce((s, e) => s + e.total, 0);
     const totalOtherIncome = income.reduce((s, i) => s + i.total, 0);
     const netProfit = grossProfit - totalExpenses + totalOtherIncome;
 
-    res.json({ success: true, data: { revenue, cogs, grossProfit, expenses, totalExpenses, otherIncome: income, totalOtherIncome, netProfit, period: { start, end } } });
+    res.json({ success: true, data: { revenue, tax, cogs, grossProfit, expenses, totalExpenses, otherIncome: income, totalOtherIncome, netProfit, period: { start, end } } });
   } catch (err) { next(err); }
 };
 
 exports.topProducts = async (req, res, next) => {
   try {
     const { limit = 10, startDate, endDate } = req.query;
-    const start = startDate ? new Date(startDate) : new Date(new Date().setDate(1));
-    const end = endDate ? new Date(new Date(endDate).setHours(23, 59, 59)) : new Date();
+    const { start, end } = dateRange(startDate, endDate); // WIB, bukan UTC
 
     const data = await Transaction.aggregate([
       { $match: settledBetween(start, end) },
@@ -107,8 +114,7 @@ exports.topProducts = async (req, res, next) => {
 exports.topCategories = async (req, res, next) => {
   try {
     const { limit = 10, startDate, endDate } = req.query;
-    const start = startDate ? new Date(startDate) : new Date(new Date().setDate(1));
-    const end = endDate ? new Date(new Date(endDate).setHours(23, 59, 59)) : new Date();
+    const { start, end } = dateRange(startDate, endDate); // WIB, bukan UTC
 
     const data = await Transaction.aggregate([
       { $match: settledBetween(start, end) },
@@ -152,8 +158,7 @@ exports.topCategories = async (req, res, next) => {
 exports.cashflow = async (req, res, next) => {
   try {
     const { startDate, endDate } = req.query;
-    const start = startDate ? new Date(startDate) : new Date(new Date().setDate(1));
-    const end = endDate ? new Date(new Date(endDate).setHours(23, 59, 59)) : new Date();
+    const { start, end } = dateRange(startDate, endDate); // WIB, bukan UTC
 
     // Catatan manual di menu Keuangan + kas masuk otomatis dari kasir (penjualan, uang muka, cicilan).
     // Catatan manual berkategori penjualan/piutang_masuk tidak dihitung lagi supaya tidak dobel.
@@ -176,8 +181,7 @@ exports.cashflow = async (req, res, next) => {
 exports.customPriceReport = async (req, res, next) => {
   try {
     const { startDate, endDate } = req.query;
-    const start = startDate ? new Date(startDate) : new Date(new Date().setDate(1));
-    const end = endDate ? new Date(new Date(endDate).setHours(23, 59, 59)) : new Date();
+    const { start, end } = dateRange(startDate, endDate); // WIB, bukan UTC
 
     const data = await Transaction.aggregate([
       { $match: settledBetween(start, end) },
