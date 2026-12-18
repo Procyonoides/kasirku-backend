@@ -24,18 +24,19 @@ app.use('/uploads', express.static(uploadPath));
 
 // Security Middleware
 app.use(helmet());
+// Origin yang diizinkan:
+// - localhost / 127.0.0.1 dan alamat jaringan lokal (192.168.x.x, 10.x.x.x, 172.16-31.x.x),
+//   supaya kasir bisa dibuka dari tablet/komputer lain di jaringan toko
+// - FRONTEND_URL, dan daftar tambahan di CORS_ORIGINS (dipisah koma)
+const LOCAL_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(:\d+)?$/;
+const EXTRA_ORIGINS = [process.env.FRONTEND_URL, ...(process.env.CORS_ORIGINS || '').split(',')]
+  .map(s => (s || '').trim()).filter(Boolean);
+
 app.use(cors({
   origin: (origin, callback) => {
     // Izinkan request tanpa origin (Postman, curl, dll)
     if (!origin) return callback(null, true);
-    // Development: izinkan semua localhost
-    if (process.env.NODE_ENV === 'development' && /^http:\/\/localhost(:\d+)?$/.test(origin)) {
-      return callback(null, true);
-    }
-    // Production: hanya FRONTEND_URL
-    if (origin === process.env.FRONTEND_URL) {
-      return callback(null, true);
-    }
+    if (LOCAL_ORIGIN.test(origin) || EXTRA_ORIGINS.includes(origin)) return callback(null, true);
     callback(new Error('Not allowed by CORS'));
   },
   credentials: true,
