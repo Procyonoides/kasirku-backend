@@ -90,21 +90,26 @@ exports.profitLoss = async (req, res, next) => {
 
 exports.topProducts = async (req, res, next) => {
   try {
-    const { limit = 10, startDate, endDate } = req.query;
+    const { startDate, endDate } = req.query;
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10));
     const { start, end } = dateRange(startDate, endDate); // WIB, bukan UTC
 
     const data = await Transaction.aggregate([
       { $match: settledBetween(start, end) },
+      // Bagian pendapatan item setelah diskon transaksi & potongan poin (dibagi proporsional per item)
+      { $addFields: { _net: { $cond: [{ $gt: ['$subtotal', 0] },
+        { $divide: [{ $subtract: ['$subtotal', { $add: [{ $ifNull: ['$discountTotal', 0] }, { $ifNull: ['$pointsDiscount', 0] }] }] }, '$subtotal'] }, 0] } } },
       { $unwind: '$items' },
       { $group: {
         _id: '$items.product',
         productName: { $first: '$items.productName' },
         totalQty: { $sum: '$items.qty' },
-        totalRevenue: { $sum: '$items.subtotal' },
-        totalProfit: { $sum: { $multiply: [{ $subtract: ['$items.sellPrice', '$items.buyPrice'] }, '$items.qty'] } }
+        totalRevenue: { $sum: { $multiply: ['$items.subtotal', '$_net'] } },
+        totalProfit: { $sum: { $subtract: [{ $multiply: ['$items.subtotal', '$_net'] }, { $multiply: ['$items.buyPrice', '$items.qty'] }] } }
       }},
       { $sort: { totalQty: -1 } },
-      { $limit: Number(limit) }
+      { $set: { totalRevenue: { $round: ['$totalRevenue', 0] }, totalProfit: { $round: ['$totalProfit', 0] } } },
+      { $limit: limit }
     ]);
 
     res.json({ success: true, data });
@@ -113,11 +118,15 @@ exports.topProducts = async (req, res, next) => {
 
 exports.topCategories = async (req, res, next) => {
   try {
-    const { limit = 10, startDate, endDate } = req.query;
+    const { startDate, endDate } = req.query;
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10));
     const { start, end } = dateRange(startDate, endDate); // WIB, bukan UTC
 
     const data = await Transaction.aggregate([
       { $match: settledBetween(start, end) },
+      // Bagian pendapatan item setelah diskon transaksi & potongan poin (dibagi proporsional per item)
+      { $addFields: { _net: { $cond: [{ $gt: ['$subtotal', 0] },
+        { $divide: [{ $subtract: ['$subtotal', { $add: [{ $ifNull: ['$discountTotal', 0] }, { $ifNull: ['$pointsDiscount', 0] }] }] }, '$subtotal'] }, 0] } } },
       { $unwind: '$items' },
       { $lookup: {
         from: 'products',
@@ -130,8 +139,8 @@ exports.topCategories = async (req, res, next) => {
         _id: '$productData.category',
         categoryName: { $first: '$productData.category' },
         totalQty: { $sum: '$items.qty' },
-        totalRevenue: { $sum: '$items.subtotal' },
-        totalProfit: { $sum: { $multiply: [{ $subtract: ['$items.sellPrice', '$items.buyPrice'] }, '$items.qty'] } }
+        totalRevenue: { $sum: { $multiply: ['$items.subtotal', '$_net'] } },
+        totalProfit: { $sum: { $subtract: [{ $multiply: ['$items.subtotal', '$_net'] }, { $multiply: ['$items.buyPrice', '$items.qty'] }] } }
       }},
       { $lookup: {
         from: 'categories',
@@ -148,7 +157,8 @@ exports.topCategories = async (req, res, next) => {
         totalProfit: 1
       }},
       { $sort: { totalQty: -1 } },
-      { $limit: Number(limit) }
+      { $set: { totalRevenue: { $round: ['$totalRevenue', 0] }, totalProfit: { $round: ['$totalProfit', 0] } } },
+      { $limit: limit }
     ]);
 
     res.json({ success: true, data });
