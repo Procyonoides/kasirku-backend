@@ -26,19 +26,23 @@ exports.login = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
+// Register publik HANYA untuk setup pertama (database belum punya user sama sekali).
+// Akun yang dibuat selalu owner. Setelah itu, user baru dibuat owner lewat menu Users (/api/users).
 exports.register = async (req, res, next) => {
   try {
-    const { name, username, password, role } = req.body;
+    const { name, username, password } = req.body;
     if (!name || !username || !password) {
       return res.status(400).json({ success: false, message: 'Nama, username, dan password wajib diisi.' });
     }
     if (password.length < 6) {
       return res.status(400).json({ success: false, message: 'Password minimal 6 karakter.' });
     }
-    const existingOwner = await User.findOne({ role: 'owner' });
-    const assignedRole = existingOwner ? (role || 'kasir') : 'owner';
+    const userCount = await User.estimatedDocumentCount();
+    if (userCount > 0) {
+      return res.status(403).json({ success: false, message: 'Pendaftaran ditutup. Minta owner membuatkan akun lewat menu Users.' });
+    }
 
-    const user = await User.create({ name, username, password, role: assignedRole });
+    const user = await User.create({ name, username, password, role: 'owner' });
     const token = generateToken(user._id);
 
     res.status(201).json({ success: true, message: 'Akun berhasil dibuat.', data: { token, user } });

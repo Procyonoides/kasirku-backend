@@ -41,7 +41,20 @@ app.use(cors({
   credentials: true,
 }));
 
-// Rate Limiting — hanya aktif di production
+// Rate limit login/register SELALU aktif (juga saat NODE_ENV=development),
+// supaya password tidak bisa ditebak berulang-ulang. Login yang berhasil tidak dihitung.
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  skipSuccessfulRequests: true,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Terlalu banyak percobaan login, coba lagi dalam 15 menit.' }
+});
+app.use('/api/auth/login', authLimiter);
+app.use('/api/auth/register', authLimiter);
+
+// Rate limit umum — hanya aktif di production
 if (process.env.NODE_ENV === 'production') {
   const limiter = rateLimit({
     windowMs: 15 * 60 * 1000,
@@ -51,16 +64,6 @@ if (process.env.NODE_ENV === 'production') {
     message: { success: false, message: 'Terlalu banyak request, coba lagi nanti.' }
   });
   app.use('/api/', limiter);
-
-  const authLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 15,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: { success: false, message: 'Terlalu banyak percobaan login, coba lagi dalam 15 menit.' }
-  });
-  app.use('/api/auth/login', authLimiter);
-  app.use('/api/auth/register', authLimiter);
 }
 
 // General Middleware

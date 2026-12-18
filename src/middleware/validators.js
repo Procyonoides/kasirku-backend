@@ -46,10 +46,8 @@ exports.validateRegister = [
     .matches(/^[a-zA-Z0-9_-]+$/).withMessage('Username hanya alfanumerik, underscore, dash'),
   body('password')
     .notEmpty().withMessage('Password wajib diisi')
-    .isLength({ min: 6 }).withMessage('Password minimal 6 karakter'),
-  body('role')
-    .optional()
-    .isIn(['owner', 'admin', 'kasir']).withMessage('Role tidak valid')
+    .isLength({ min: 6 }).withMessage('Password minimal 6 karakter')
+  // role sengaja tidak diterima: register publik selalu membuat owner pertama
 ];
 
 exports.validateChangePassword = [

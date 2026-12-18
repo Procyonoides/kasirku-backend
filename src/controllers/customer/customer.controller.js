@@ -116,16 +116,30 @@ exports.getTransactions = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
+// Hanya field profil yang boleh diisi dari form. Saldo hutang, poin, dan statistik
+// diatur oleh sistem (transaksi/pembayaran), jadi tidak boleh dikirim langsung lewat body.
+const EDITABLE_FIELDS = ['name', 'phone', 'email', 'address', 'notes'];
+const pickEditable = (req) => {
+  const data = {};
+  EDITABLE_FIELDS.forEach(k => { if (req.body[k] !== undefined) data[k] = req.body[k]; });
+  // Limit kredit hanya boleh diatur owner/admin
+  if (req.body.creditLimit !== undefined && ['owner', 'admin'].includes(req.user.role)) {
+    data.creditLimit = Math.max(0, Number(req.body.creditLimit) || 0);
+  }
+  return data;
+};
+
 exports.create = async (req, res, next) => {
   try {
-    const customer = await Customer.create(req.body);
+    const customer = await Customer.create(pickEditable(req));
     res.status(201).json({ success: true, data: customer });
   } catch (err) { next(err); }
 };
 
 exports.update = async (req, res, next) => {
   try {
-    const customer = await Customer.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
+    const customer = await Customer.findByIdAndUpdate(req.params.id, pickEditable(req), { returnDocument: 'after', runValidators: true });
+    if (!customer) return res.status(404).json({ success: false, message: 'Pelanggan tidak ditemukan.' });
     res.json({ success: true, data: customer });
   } catch (err) { next(err); }
 };
