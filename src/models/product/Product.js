@@ -32,11 +32,18 @@ productSchema.index({ category: 1 });
 productSchema.set('toJSON', { virtuals: true });
 productSchema.set('toObject', { virtuals: true });
 
+// SKU otomatis dari penghitung atomik. Dulu memakai countDocuments()+1, yang bentrok
+// setelah ada produk dihapus atau saat dua produk dibuat bersamaan.
 productSchema.pre('save', async function () {
-  if (!this.sku) {
-    const count = await mongoose.model('Product').countDocuments();
-    this.sku = `PRD-${String(count + 1).padStart(5, '0')}`;
+  if (this.sku) return;
+  const Counter = require('../counter/Counter');
+  const Product = mongoose.model('Product');
+  for (let i = 0; i < 20; i++) {
+    const candidate = `PRD-${String(await Counter.next('sku', this.$session())).padStart(5, '0')}`;
+    // Lewati nomor yang sudah dipakai (mis. SKU yang diketik manual)
+    if (!(await Product.exists({ sku: candidate }).session(this.$session()))) { this.sku = candidate; return; }
   }
+  throw new Error('Gagal membuat SKU otomatis.');
 });
 
 module.exports = mongoose.model('Product', productSchema);

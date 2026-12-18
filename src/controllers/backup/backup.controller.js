@@ -4,6 +4,7 @@ const fs = require('fs');
 const archiver = require('archiver');
 const Setting = require('../../models/setting/Setting');
 const { syncInvoiceCounter } = require('../../utils/invoiceCounter');
+const { syncSkuCounter } = require('../../utils/skuCounter');
 
 // Hapus file/folder sementara tanpa melempar error (dipakai di semua jalur keluar restore)
 const cleanup = (...paths) => paths.forEach(p => { try { fs.rmSync(p, { recursive: true, force: true }); } catch { /* abaikan */ } });
@@ -193,6 +194,7 @@ exports.restore = async (req, res, next) => {
 
           // Nomor invoice berikutnya harus melanjutkan data hasil restore
           try { await syncInvoiceCounter(); } catch (e) { console.error('sync invoice counter error:', e); }
+          try { await syncSkuCounter(); } catch (e) { console.error('sync sku counter error:', e); }
 
           res.json({ success: true, message: 'Database berhasil direstore.' });
         });

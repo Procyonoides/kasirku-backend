@@ -11,6 +11,9 @@ const connectDB = async () => {
     const maxSeq = await syncInvoiceCounter();
     logger.info(`🧾 Penghitung invoice siap (nomor terakhir: ${maxSeq})`);
 
+    const { syncSkuCounter } = require('../utils/skuCounter');
+    await syncSkuCounter();
+
     const { runMigrations } = require('../utils/migrations');
     await runMigrations();
 
