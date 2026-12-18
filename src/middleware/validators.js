@@ -8,11 +8,13 @@ const { body, query, param, validationResult } = require('express-validator');
 exports.validate = (req, res, next) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
+    const list = errors.array();
     return res.status(400).json({
       success: false,
-      message: 'Validation failed',
-      errors: errors.array().map(err => ({
-        field: err.param,
+      // Pesan pertama ditampilkan langsung ke pengguna (frontend membaca error.message)
+      message: list[0]?.msg || 'Data tidak valid.',
+      errors: list.map(err => ({
+        field: err.path, // express-validator v7: 'param' sudah diganti 'path'
         message: err.msg
       }))
     });
@@ -271,12 +273,33 @@ exports.validateTransactionCreate = [
     .isMongoId().withMessage('Product ID invalid'),
   body('items.*.qty')
     .isInt({ min: 1 }).withMessage('Qty harus minimal 1'),
+  body('items.*.discount')
+    .optional({ nullable: true })
+    .isFloat({ min: 0 }).withMessage('Diskon item tidak boleh negatif'),
+  body('items.*.customPrice')
+    .optional({ values: 'falsy' }) // kosong/null/0 tidak perlu dicek ('' = tidak pakai harga custom)
+    .isFloat({ min: 0 }).withMessage('Harga custom tidak boleh negatif'),
+  body('discountAmount')
+    .optional({ nullable: true })
+    .isFloat({ min: 0 }).withMessage('Diskon tidak boleh negatif'),
   body('discountPercent')
-    .optional()
+    .optional({ nullable: true })
     .isFloat({ min: 0, max: 100 }).withMessage('Diskon harus 0-100%'),
+  body('taxPercent')
+    .optional({ nullable: true })
+    .isFloat({ min: 0, max: 100 }).withMessage('Pajak harus 0-100%'),
   body('surcharge')
     .optional({ nullable: true })
     .isFloat({ min: 0 }).withMessage('Biaya tambahan tidak boleh negatif'),
+  body('pointsUsed')
+    .optional({ nullable: true })
+    .isInt({ min: 0 }).withMessage('Poin harus bilangan bulat, minimal 0'),
+  body('amountPaid')
+    .optional({ nullable: true })
+    .isFloat({ min: 0 }).withMessage('Uang diterima tidak boleh negatif'),
+  body('downPayment')
+    .optional({ nullable: true })
+    .isFloat({ min: 0 }).withMessage('Uang muka tidak boleh negatif'),
   body('paymentMethod')
     .notEmpty().withMessage('Metode pembayaran wajib diisi')
     .isIn(['tunai', 'transfer', 'qris', 'hutang', 'kartu_debit', 'kartu_kredit']).withMessage('Metode pembayaran tidak valid'),

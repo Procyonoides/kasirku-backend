@@ -5,10 +5,20 @@ const DebtPayment = require('../../models/customer/DebtPayment');
 const mongoose = require('mongoose');
 const PointHistory = require('../../models/customer/PointHistory');
 const Finance = require('../../models/finance/Finance');
-const { settledBetween } = require('../../utils/reportFilters');
+const { settledBetween, startOfDay, endOfDay, todayRange } = require('../../utils/reportFilters');
 
 // Escape karakter khusus regex supaya pencarian aman (mis. tanda kurung, titik)
 const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// Error dengan status HTTP (dibaca errorHandler lewat err.statusCode). Dipakai untuk kesalahan
+// input pengguna (stok kurang, poin kurang, dll) supaya tidak dibalas 500.
+const httpError = (statusCode, message) => Object.assign(new Error(message), { statusCode });
+
+// Semua nominal dibulatkan ke Rupiah utuh supaya tidak muncul pecahan seperti Rp 4.999,9999
+const roundRp = (n) => Math.round(Number(n) || 0);
+
+const POINT_VALUE = 100; // 1 poin = Rp 100
+const PAYMENT_METHODS = ['tunai', 'transfer', 'qris', 'kartu_debit', 'kartu_kredit'];
 
 // Ringkasan penjualan per produk berdasarkan filter item (nama/SKU dan/atau kategori)
 // Transaksi dibatalkan tidak dihitung, kecuali memang difilter status "dibatalkan"
@@ -188,109 +198,170 @@ exports.getOne = async (req, res, next) => {
 };
 
 exports.create = async (req, res, next) => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
   try {
-    const { items, customerId, paymentMethod, amountPaid, discountPercent, surcharge, taxPercent, notes, pointsUsed, downPayment: downPaymentInput, downPaymentMethod: downPaymentMethodInput, keepChange } = req.body;
+    // connection.transaction() otomatis mengulang kalau bentrok dengan transaksi lain
+    // (mis. dua kasir menjual produk yang sama bersamaan), jadi semua nilai dihitung di dalam callback.
+    const transaction = await mongoose.connection.transaction(async (session) => {
+      const {
+        items, customerId, paymentMethod, amountPaid, discountAmount: discountAmountInput, discountPercent,
+        surcharge, taxPercent, notes, pointsUsed, downPayment: downPaymentInput,
+        downPaymentMethod: downPaymentMethodInput, keepChange
+      } = req.body;
 
-    let subtotal = 0;
-    const transactionItems = [];
+      let subtotal = 0;
+      const transactionItems = [];
 
-    for (const item of items) {
-      const product = await Product.findById(item.productId).session(session);
-      if (!product || !product.isActive) throw new Error(`Produk tidak ditemukan.`);
-      if (product.stock < item.qty) throw new Error(`Stok ${product.name} tidak mencukupi. Tersisa: ${product.stock}`);
+      for (const item of items) {
+        const qty = Number(item.qty);
 
-      let sellPrice = product.sellPrice;
-      let isCustomPrice = false;
-
-      if (item.customPrice !== undefined && item.customPrice !== null && item.customPrice !== '') {
-        const customPrice = Number(item.customPrice);
-        if (isNaN(customPrice) || customPrice < 0) {
-          throw new Error(`Harga custom untuk ${product.name} tidak valid.`);
+        // Kurangi stok secara atomik: hanya berhasil kalau produk aktif dan stoknya cukup
+        const product = await Product.findOneAndUpdate(
+          { _id: item.productId, isActive: true, stock: { $gte: qty } },
+          { $inc: { stock: -qty } },
+          { session, returnDocument: 'before' }
+        );
+        if (!product) {
+          const existing = await Product.findById(item.productId).session(session).select('name stock isActive');
+          if (!existing || !existing.isActive) throw httpError(400, 'Produk tidak ditemukan atau sudah nonaktif.');
+          throw httpError(400, `Stok ${existing.name} tidak mencukupi. Tersisa: ${existing.stock}`);
         }
-        sellPrice = customPrice;
-        isCustomPrice = true;
+
+        let sellPrice = product.sellPrice;
+        let isCustomPrice = false;
+        if (item.customPrice !== undefined && item.customPrice !== null && item.customPrice !== '') {
+          const customPrice = Number(item.customPrice);
+          if (isNaN(customPrice) || customPrice < 0) {
+            throw httpError(400, `Harga custom untuk ${product.name} tidak valid.`);
+          }
+          sellPrice = roundRp(customPrice);
+          isCustomPrice = true;
+        }
+
+        const gross = sellPrice * qty;
+        const itemDiscount = Math.min(roundRp(item.discount), gross);
+        const itemSubtotal = gross - itemDiscount;
+        subtotal += itemSubtotal;
+
+        transactionItems.push({
+          product: product._id,
+          productName: product.name,
+          productSku: product.sku,
+          qty,
+          buyPrice: product.buyPrice,
+          sellPrice,
+          originalPrice: product.sellPrice,
+          isCustomPrice,
+          discount: itemDiscount,
+          subtotal: itemSubtotal
+        });
       }
 
-      const itemSubtotal = (sellPrice * item.qty) - (item.discount || 0);
-      subtotal += itemSubtotal;
+      // Diskon: frontend mengirim nominal Rupiah (discountAmount). discountPercent tetap didukung untuk klien lama.
+      const discountAmount = (discountAmountInput !== undefined && discountAmountInput !== null)
+        ? roundRp(discountAmountInput)
+        : roundRp(subtotal * ((Number(discountPercent) || 0) / 100));
+      if (discountAmount > subtotal) throw httpError(400, 'Diskon melebihi subtotal belanja.');
 
-      transactionItems.push({
-        product: product._id,
-        productName: product.name,
-        productSku: product.sku,
-        qty: item.qty,
-        buyPrice: product.buyPrice,
-        sellPrice,
-        originalPrice: product.sellPrice,
-        isCustomPrice,
-        discount: item.discount || 0,
-        subtotal: itemSubtotal
+      const afterDiscount = subtotal - discountAmount;
+      const taxPct = Number(taxPercent) || 0;
+      const taxAmount = roundRp(afterDiscount * (taxPct / 100));
+      const surchargeAmount = Math.max(0, roundRp(surcharge)); // biaya tambahan / pembulatan
+      const totalBeforePoints = afterDiscount + taxAmount + surchargeAmount;
+
+      // Pelanggan (kalau dipilih harus benar-benar ada dan aktif)
+      let customer = null;
+      if (customerId) {
+        customer = await Customer.findOne({ _id: customerId, isActive: true }).session(session);
+        if (!customer) throw httpError(400, 'Pelanggan tidak ditemukan atau sudah dihapus.');
+      }
+
+      // Poin hanya untuk pelanggan terdaftar, tidak boleh melebihi saldo, dan tidak boleh melebihi nilai belanja
+      const pointsToUse = Number(pointsUsed) || 0;
+      if (pointsToUse > 0) {
+        if (!customer) throw httpError(400, 'Poin hanya bisa dipakai oleh pelanggan terdaftar.');
+        if (pointsToUse > customer.points) throw httpError(400, `Poin tidak mencukupi. Saldo: ${customer.points} poin.`);
+        const maxUsable = Math.floor(totalBeforePoints / POINT_VALUE);
+        if (pointsToUse > maxUsable) {
+          throw httpError(400, `Poin yang dipakai melebihi total belanja (maksimal ${maxUsable} poin).`);
+        }
+      }
+      const pointsDiscount = pointsToUse * POINT_VALUE;
+      const grandTotal = Math.max(0, totalBeforePoints - pointsDiscount);
+
+      const isDebt = paymentMethod === 'hutang';
+      const isCash = paymentMethod === 'tunai';
+      const paid = roundRp(amountPaid);
+      if (isCash && paid < grandTotal) {
+        throw httpError(400, `Uang diterima (Rp ${paid.toLocaleString('id-ID')}) kurang dari total (Rp ${grandTotal.toLocaleString('id-ID')}).`);
+      }
+      const change = isCash ? paid - grandTotal : 0;
+
+      // Kembalian tidak diambil: hanya untuk pembayaran tunai yang memang ada kembaliannya
+      const keptChange = (keepChange === true && isCash && change > 0) ? change : 0;
+
+      // Uang muka (hutang sebagian): hanya berlaku untuk metode hutang
+      const downPayment = isDebt ? Math.max(0, roundRp(downPaymentInput)) : 0;
+      if (isDebt && downPayment > 0 && downPayment >= grandTotal) {
+        throw httpError(400, 'Uang muka harus kurang dari total. Untuk bayar penuh, pilih metode pembayaran Tunai.');
+      }
+
+      // Metode pembayaran uang muka (kalau tidak dikirim, dianggap tunai seperti sebelumnya)
+      const downPaymentMethod = downPaymentMethodInput || 'tunai';
+      if (downPayment > 0 && !PAYMENT_METHODS.includes(downPaymentMethod)) {
+        throw httpError(400, 'Metode pembayaran uang muka tidak valid.');
+      }
+      const debtAmount = isDebt ? grandTotal - downPayment : 0; // sisa yang benar-benar jadi hutang
+
+      // Limit kredit (0 = tanpa batas)
+      if (isDebt && customer && customer.creditLimit > 0 && customer.currentDebt + debtAmount > customer.creditLimit) {
+        const sisaLimit = Math.max(0, customer.creditLimit - customer.currentDebt);
+        throw httpError(400, `Melebihi limit kredit ${customer.name}. Sisa limit: Rp ${sisaLimit.toLocaleString('id-ID')}.`);
+      }
+
+      const pointsEarned = customer ? Math.floor(grandTotal / 10000) : 0;
+
+      const transaction = new Transaction({
+        items: transactionItems,
+        customer: customer ? customer._id : null,
+        customerName: customer ? customer.name : 'Umum',
+        subtotal,
+        discountTotal: discountAmount,
+        discountPercent: subtotal > 0 ? Math.round((discountAmount / subtotal) * 10000) / 100 : 0,
+        tax: taxAmount,
+        taxPercent: taxPct,
+        surcharge: surchargeAmount,
+        grandTotal,
+        paymentMethod,
+        amountPaid: isCash ? paid : (paid || grandTotal),
+        change,
+        isDebt,
+        downPayment,
+        downPaymentMethod: downPayment > 0 ? downPaymentMethod : 'tunai',
+        keptChange,
+        status: isDebt ? 'hutang' : 'selesai',
+        notes,
+        pointsUsed: pointsToUse,
+        pointsEarned,
+        pointsDiscount,
+        cashier: req.user._id
       });
 
-      await Product.findByIdAndUpdate(product._id, { $inc: { stock: -item.qty } }, { session });
-    }
-
-    const discountAmount = subtotal * ((discountPercent || 0) / 100);
-    const afterDiscount = subtotal - discountAmount;
-    const taxAmount = afterDiscount * ((taxPercent || 0) / 100);
-
-    // Hitung diskon dari poin
-    const pointsToUse = pointsUsed || 0;
-    if (customerId && pointsToUse > 0) {
-      const customer = await Customer.findById(customerId).session(session);
-      if (customer && pointsToUse > customer.points) {
-        throw new Error('Poin tidak mencukupi.');
-      }
-    }
-    const pointsDiscount = pointsToUse * 100; // 1 poin = Rp 100
-    const surchargeAmount = Math.max(0, Number(surcharge) || 0); // biaya tambahan / pembulatan
-    const grandTotal = Math.max(0, afterDiscount + taxAmount + surchargeAmount - pointsDiscount);
-
-    const isDebt = paymentMethod === 'hutang';
-    const change = isDebt ? 0 : Math.max(0, (amountPaid || 0) - grandTotal);
-
-    // Kembalian tidak diambil: hanya untuk pembayaran tunai yang memang ada kembaliannya
-    const keptChange = (keepChange === true && paymentMethod === 'tunai' && change > 0) ? change : 0;
-
-    // Uang muka (hutang sebagian): hanya berlaku untuk metode hutang
-    const downPayment = isDebt ? Math.max(0, Number(downPaymentInput) || 0) : 0;
-    if (isDebt && downPayment > 0 && downPayment >= grandTotal) {
-      throw new Error('Uang muka harus kurang dari total. Untuk bayar penuh, pilih metode pembayaran Tunai.');
-    }
-
-    // Metode pembayaran uang muka (kalau tidak dikirim, dianggap tunai seperti sebelumnya)
-    const DOWN_PAYMENT_METHODS = ['tunai', 'transfer', 'qris', 'kartu_debit', 'kartu_kredit'];
-    const downPaymentMethod = downPaymentMethodInput || 'tunai';
-    if (downPayment > 0 && !DOWN_PAYMENT_METHODS.includes(downPaymentMethod)) {
-      throw new Error('Metode pembayaran uang muka tidak valid.');
-    }
-    const debtAmount = isDebt ? grandTotal - downPayment : 0; // sisa yang benar-benar jadi hutang
-
-    let customerName = 'Umum';
-    if (customerId) {
-      const customer = await Customer.findById(customerId).session(session);
       if (customer) {
-        customerName = customer.name;
         if (isDebt) customer.currentDebt += debtAmount;
         customer.totalTransactions += 1;
         customer.totalSpent += grandTotal;
         customer.lastTransactionAt = new Date();
 
-        const pointsEarned = Math.floor(grandTotal / 10000);
-        const balanceBefore = customer.points;
-
         // Kurangi poin yang dipakai
         if (pointsToUse > 0) {
           await PointHistory.create([{
             customer: customer._id,
-            transaction: null,
+            transaction: transaction._id,
             type: 'used',
             points: pointsToUse,
             description: 'Penukaran poin',
-            balanceBefore: balanceBefore,
-            balanceAfter: balanceBefore - pointsToUse
+            balanceBefore: customer.points,
+            balanceAfter: customer.points - pointsToUse
           }], { session });
           customer.points -= pointsToUse;
         }
@@ -299,7 +370,7 @@ exports.create = async (req, res, next) => {
         if (pointsEarned > 0) {
           await PointHistory.create([{
             customer: customer._id,
-            transaction: null,
+            transaction: transaction._id,
             type: 'earned',
             points: pointsEarned,
             description: 'Poin dari transaksi',
@@ -309,136 +380,109 @@ exports.create = async (req, res, next) => {
           customer.points += pointsEarned;
         }
 
-        if (customer.points < 0) customer.points = 0;
         await customer.save({ session });
       }
-    }
 
-    const transaction = new Transaction({
-        items: transactionItems,
-        customer: customerId || null,
-        customerName,
-        subtotal,
-        discountTotal: discountAmount,
-        discountPercent: discountPercent || 0,
-        tax: taxAmount,
-        taxPercent: taxPercent || 0,
-        surcharge: surchargeAmount,
-        grandTotal,
-        paymentMethod,
-        amountPaid: amountPaid || grandTotal,
-        change,
-        isDebt,
-        downPayment,
-        downPaymentMethod: downPayment > 0 ? downPaymentMethod : 'tunai',
-        keptChange,
-        status: isDebt ? 'hutang' : 'selesai',
-        notes,
-        pointsUsed: pointsToUse,
-        pointsEarned: Math.floor(grandTotal / 10000),
-        pointsDiscount,
-        cashier: req.user._id
+      await transaction.save({ session });
+
+      // Kembalian yang tidak diambil dicatat otomatis sebagai pemasukan lain di Keuangan
+      if (keptChange > 0) {
+        await Finance.create([{
+          type: 'pemasukan',
+          category: 'lain_lain_masuk',
+          amount: keptChange,
+          description: `Kembalian tidak diambil (${transaction.invoiceNumber})`,
+          transactionRef: transaction._id,
+          paymentMethod: 'tunai',
+          recordedBy: req.user._id
+        }], { session });
+      }
+
+      return transaction;
     });
 
-    await transaction.save({ session });
-
-    // Kembalian yang tidak diambil dicatat otomatis sebagai pemasukan lain di Keuangan
-    if (keptChange > 0) {
-      await Finance.create([{
-        type: 'pemasukan',
-        category: 'lain_lain_masuk',
-        amount: keptChange,
-        description: `Kembalian tidak diambil (${transaction.invoiceNumber})`,
-        transactionRef: transaction._id,
-        paymentMethod: 'tunai',
-        recordedBy: req.user._id
-      }], { session });
-    }
-
-    await session.commitTransaction();
     res.status(201).json({ success: true, message: 'Transaksi berhasil.', data: transaction });
-  } catch (err) {
-    await session.abortTransaction();
-    next(err);
-  } finally {
-    session.endSession();
-  }
+  } catch (err) { next(err); }
 };
 
 exports.cancel = async (req, res, next) => {
   try {
-    const transaction = await Transaction.findById(req.params.id);
-    if (!transaction) return res.status(404).json({ success: false, message: 'Transaksi tidak ditemukan.' });
-    if (transaction.status === 'dibatalkan') return res.status(400).json({ success: false, message: 'Transaksi sudah dibatalkan.' });
-
-    // Hutang yang sudah ada cicilan susulan tidak boleh dibatalkan
-    if (transaction.paymentMethod === 'hutang') {
-      const cicilan = await DebtPayment.countDocuments({ transaction: transaction._id });
-      if (cicilan > 0) {
-        return res.status(400).json({
-          success: false,
-          message: 'Transaksi hutang yang sudah ada pembayaran cicilan tidak bisa dibatalkan.'
-        });
+    await mongoose.connection.transaction(async (session) => {
+      // Ubah status secara atomik: kalau dua orang menekan "Batalkan" bersamaan,
+      // hanya satu yang berhasil, jadi stok/poin tidak dikembalikan dua kali.
+      const transaction = await Transaction.findOneAndUpdate(
+        { _id: req.params.id, status: { $ne: 'dibatalkan' } },
+        { $set: { status: 'dibatalkan', isDebt: false } },
+        { session, returnDocument: 'before' }
+      );
+      if (!transaction) {
+        const exists = await Transaction.exists({ _id: req.params.id }).session(session);
+        throw exists ? httpError(400, 'Transaksi sudah dibatalkan.') : httpError(404, 'Transaksi tidak ditemukan.');
       }
-    }
 
-    for (const item of transaction.items) {
-      await Product.findByIdAndUpdate(item.product, { $inc: { stock: item.qty } });
-    }
-
-    // Pelanggan terdaftar: balikkan statistik, saldo hutang, dan poin dari transaksi ini
-    if (transaction.customer) {
-      const customer = await Customer.findById(transaction.customer);
-      if (customer) {
-        if (transaction.isDebt) {
-          customer.currentDebt = Math.max(0, customer.currentDebt - (transaction.grandTotal - (transaction.downPayment || 0)));
+      // Hutang yang sudah ada cicilan susulan tidak boleh dibatalkan (throw = semua perubahan di atas dibatalkan)
+      if (transaction.paymentMethod === 'hutang') {
+        const cicilan = await DebtPayment.countDocuments({ transaction: transaction._id }).session(session);
+        if (cicilan > 0) {
+          throw httpError(400, 'Transaksi hutang yang sudah ada pembayaran cicilan tidak bisa dibatalkan.');
         }
-        customer.totalTransactions = Math.max(0, customer.totalTransactions - 1);
-        customer.totalSpent = Math.max(0, customer.totalSpent - transaction.grandTotal);
-
-        // Poin yang dipakai dikembalikan
-        const pointsUsed = transaction.pointsUsed || 0;
-        if (pointsUsed > 0) {
-          await PointHistory.create({
-            customer: customer._id,
-            transaction: transaction._id,
-            type: 'earned',
-            points: pointsUsed,
-            description: `Poin dikembalikan (pembatalan ${transaction.invoiceNumber})`,
-            balanceBefore: customer.points,
-            balanceAfter: customer.points + pointsUsed
-          });
-          customer.points += pointsUsed;
-        }
-
-        // Poin yang didapat dari transaksi ini ditarik kembali
-        const pointsEarned = transaction.pointsEarned || 0;
-        if (pointsEarned > 0) {
-          const balanceAfter = Math.max(0, customer.points - pointsEarned);
-          await PointHistory.create({
-            customer: customer._id,
-            transaction: transaction._id,
-            type: 'used',
-            points: customer.points - balanceAfter,
-            description: `Poin dibatalkan (pembatalan ${transaction.invoiceNumber})`,
-            balanceBefore: customer.points,
-            balanceAfter
-          });
-          customer.points = balanceAfter;
-        }
-
-        await customer.save();
       }
-    }
 
-    // Kembalian yang tidak diambil ikut dibatalkan (catatan pemasukan di Keuangan dihapus)
-    if (transaction.keptChange > 0) {
-      await Finance.deleteMany({ transactionRef: transaction._id });
-    }
+      for (const item of transaction.items) {
+        await Product.updateOne({ _id: item.product }, { $inc: { stock: item.qty } }, { session });
+      }
 
-    transaction.status = 'dibatalkan';
-    transaction.isDebt = false;
-    await transaction.save();
+      // Pelanggan terdaftar: balikkan statistik, saldo hutang, dan poin dari transaksi ini
+      if (transaction.customer) {
+        const customer = await Customer.findById(transaction.customer).session(session);
+        if (customer) {
+          if (transaction.isDebt) {
+            customer.currentDebt = Math.max(0, customer.currentDebt - (transaction.grandTotal - (transaction.downPayment || 0)));
+          }
+          customer.totalTransactions = Math.max(0, customer.totalTransactions - 1);
+          customer.totalSpent = Math.max(0, customer.totalSpent - transaction.grandTotal);
+
+          // Poin yang dipakai dikembalikan
+          const pointsUsed = transaction.pointsUsed || 0;
+          if (pointsUsed > 0) {
+            await PointHistory.create([{
+              customer: customer._id,
+              transaction: transaction._id,
+              type: 'earned',
+              points: pointsUsed,
+              description: `Poin dikembalikan (pembatalan ${transaction.invoiceNumber})`,
+              balanceBefore: customer.points,
+              balanceAfter: customer.points + pointsUsed
+            }], { session });
+            customer.points += pointsUsed;
+          }
+
+          // Poin yang didapat dari transaksi ini ditarik kembali
+          const pointsEarned = transaction.pointsEarned || 0;
+          if (pointsEarned > 0) {
+            const balanceAfter = Math.max(0, customer.points - pointsEarned);
+            await PointHistory.create([{
+              customer: customer._id,
+              transaction: transaction._id,
+              type: 'used',
+              points: customer.points - balanceAfter,
+              description: `Poin dibatalkan (pembatalan ${transaction.invoiceNumber})`,
+              balanceBefore: customer.points,
+              balanceAfter
+            }], { session });
+            customer.points = balanceAfter;
+          }
+
+          await customer.save({ session });
+        }
+      }
+
+      // Kembalian yang tidak diambil ikut dibatalkan (catatan pemasukan di Keuangan dihapus)
+      if (transaction.keptChange > 0) {
+        await Finance.deleteMany({ transactionRef: transaction._id }, { session });
+      }
+    });
+
     res.json({ success: true, message: 'Transaksi dibatalkan dan stok dikembalikan.' });
   } catch (err) { next(err); }
 };
@@ -466,11 +510,11 @@ exports.remove = async (req, res, next) => {
 };
 
 // Total semua pembayaran hutang yang sudah masuk untuk satu transaksi
-const getTotalDebtPaid = async (transactionId) => {
+const getTotalDebtPaid = async (transactionId, session = null) => {
   const [row] = await DebtPayment.aggregate([
     { $match: { transaction: new mongoose.Types.ObjectId(transactionId) } },
     { $group: { _id: null, total: { $sum: '$amountPaid' } } }
-  ]);
+  ]).session(session);
   return row ? row.total : 0;
 };
 
@@ -509,55 +553,66 @@ exports.getDebtInfo = async (req, res, next) => {
 exports.payDebt = async (req, res, next) => {
   try {
     const { paymentMethod = 'tunai', notes = '' } = req.body;
-    const amountPaid = Number(req.body.amountPaid);
+    const amountPaid = roundRp(req.body.amountPaid);
 
-    if (!Number.isFinite(amountPaid) || amountPaid <= 0) {
+    if (!Number.isFinite(Number(req.body.amountPaid)) || amountPaid <= 0) {
       return res.status(400).json({ success: false, message: 'Nominal pembayaran harus lebih dari 0.' });
     }
-
-    const transaction = await Transaction.findById(req.params.id);
-    if (!transaction || !transaction.isDebt) {
-      return res.status(404).json({ success: false, message: 'Data hutang tidak ditemukan.' });
-    }
-    if (transaction.status === 'dibatalkan') {
-      return res.status(400).json({ success: false, message: 'Transaksi ini sudah dibatalkan.' });
+    if (!PAYMENT_METHODS.includes(paymentMethod)) {
+      return res.status(400).json({ success: false, message: 'Metode pembayaran tidak valid.' });
     }
 
-    // Sisa hutang dihitung dari SEMUA pembayaran sebelumnya, bukan hanya pembayaran ini
-    const debtTotal = transaction.grandTotal - (transaction.downPayment || 0); // yang benar-benar berhutang
-    const paidBefore = await getTotalDebtPaid(transaction._id);
-    const remainingBefore = debtTotal - paidBefore;
+    const remaining = await mongoose.connection.transaction(async (session) => {
+      // Update kecil ini "mengunci" dokumen transaksi: dua pembayaran yang masuk bersamaan
+      // akan bentrok (write conflict) dan salah satunya diulang dengan data terbaru,
+      // jadi total cicilan tidak bisa melebihi sisa hutang.
+      const transaction = await Transaction.findOneAndUpdate(
+        { _id: req.params.id, isDebt: true, status: 'hutang' },
+        { $set: { updatedAt: new Date() } },
+        { session, returnDocument: 'after', timestamps: false }
+      );
+      if (!transaction) {
+        const existing = await Transaction.findById(req.params.id).session(session).select('status');
+        if (existing && existing.status === 'dibatalkan') throw httpError(400, 'Transaksi ini sudah dibatalkan.');
+        if (existing && existing.status === 'selesai') throw httpError(400, 'Hutang ini sudah lunas.');
+        throw httpError(404, 'Data hutang tidak ditemukan.');
+      }
 
-    if (amountPaid > remainingBefore) {
-      return res.status(400).json({
-        success: false,
-        message: `Nominal melebihi sisa hutang (Rp ${remainingBefore.toLocaleString('id-ID')}).`
-      });
-    }
+      // Sisa hutang dihitung dari SEMUA pembayaran sebelumnya, bukan hanya pembayaran ini
+      const debtTotal = transaction.grandTotal - (transaction.downPayment || 0); // yang benar-benar berhutang
+      const paidBefore = await getTotalDebtPaid(transaction._id, session);
+      const remainingBefore = debtTotal - paidBefore;
 
-    const remaining = remainingBefore - amountPaid;
-    if (remaining <= 0) {
-      transaction.status = 'selesai';
-      transaction.isDebt = false;
-      transaction.debtPaidAt = new Date();
-    }
+      if (amountPaid > remainingBefore) {
+        throw httpError(400, `Nominal melebihi sisa hutang (Rp ${Math.max(0, remainingBefore).toLocaleString('id-ID')}).`);
+      }
 
-    if (transaction.customer) {
-      await Customer.findByIdAndUpdate(transaction.customer, { $inc: { currentDebt: -amountPaid } });
-    }
+      const remainingAfter = remainingBefore - amountPaid;
+      if (remainingAfter <= 0) {
+        transaction.status = 'selesai';
+        transaction.isDebt = false;
+        transaction.debtPaidAt = new Date();
+      }
 
-    await DebtPayment.create({
-      customer: transaction.customer || null,
-      transaction: transaction._id,
-      totalDebt: debtTotal,
-      amountPaid,
-      remainingDebt: Math.max(0, remaining),
-      paymentMethod,
-      notes,
-      recordedBy: req.user._id
+      if (transaction.customer) {
+        await Customer.updateOne({ _id: transaction.customer }, { $inc: { currentDebt: -amountPaid } }, { session });
+      }
+
+      await DebtPayment.create([{
+        customer: transaction.customer || null,
+        transaction: transaction._id,
+        totalDebt: debtTotal,
+        amountPaid,
+        remainingDebt: Math.max(0, remainingAfter),
+        paymentMethod,
+        notes,
+        recordedBy: req.user._id
+      }], { session });
+
+      await transaction.save({ session });
+      return Math.max(0, remainingAfter);
     });
 
-    await transaction.save();
-    res.json({ success: true, message: 'Pembayaran hutang berhasil dicatat.', remainingDebt: Math.max(0, remaining) });
+    res.json({ success: true, message: 'Pembayaran hutang berhasil dicatat.', remainingDebt: remaining });
   } catch (err) { next(err); }
 };
