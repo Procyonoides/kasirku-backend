@@ -11,6 +11,9 @@ const connectDB = async () => {
     const maxSeq = await syncInvoiceCounter();
     logger.info(`🧾 Penghitung invoice siap (nomor terakhir: ${maxSeq})`);
 
+    const { runMigrations } = require('../utils/migrations');
+    await runMigrations();
+
     mongoose.connection.on('error', (err) => {
       logger.error(`MongoDB Error: ${err.message}`);
     });

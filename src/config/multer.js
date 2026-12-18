@@ -2,8 +2,9 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 
-// Pastikan folder uploads ada
-const uploadDir = 'uploads/products';
+// Folder uploads absolut (kasirku-backend/uploads/products), sama dengan folder yang disajikan
+// server.js di /uploads. Dulu relatif terhadap folder tempat server dijalankan.
+const uploadDir = path.resolve(__dirname, '..', '..', 'uploads', 'products');
 if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
@@ -36,3 +37,4 @@ const upload = multer({
 });
 
 module.exports = upload;
+module.exports.uploadDir = uploadDir;

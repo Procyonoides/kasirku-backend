@@ -3,6 +3,16 @@ const router = express.Router();
 const { authenticate, authorize } = require('../middleware/auth');
 const productController = require('../controllers/product/product.controller');
 const upload = require('../config/multer');
+const fs = require('fs');
+const path = require('path');
+
+// Hapus file foto produk dari disk. Hanya nama file yang dipakai (path.basename),
+// jadi isi field image tidak bisa diarahkan ke file di luar folder uploads.
+const removeImageFile = (image) => {
+  if (!image) return;
+  const filePath = path.join(upload.uploadDir, path.basename(String(image).split('?')[0]));
+  try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch { /* abaikan */ }
+};
 const { validateProductCreate, validateProductUpdate, validateProductSearch, validateId, validateStockUpdate, validate } = require('../middleware/validators');
 
 router.use(authenticate);
@@ -23,14 +33,13 @@ router.post('/:id/upload-image', authorize('owner', 'admin'), validateId, valida
     const product = await require('../models/product/Product').findById(req.params.id);
     if (!product) return res.status(404).json({ success: false, message: 'Produk tidak ditemukan.' });
 
-    // Hapus foto lama kalau ada
-    if (product.image) {
-      const fs = require('fs');
-      const oldPath = product.image.replace(`${process.env.APP_URL}/`, '');
-      if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
-    }
+    if (!req.file) return res.status(400).json({ success: false, message: 'File foto wajib diupload.' });
 
-    product.image = `${process.env.APP_URL}/uploads/products/${req.file.filename}`;
+    // Hapus foto lama kalau ada
+    removeImageFile(product.image);
+
+    // Simpan path relatif (bukan http://localhost:3000/...) supaya foto tampil dari perangkat mana pun
+    product.image = `/uploads/products/${req.file.filename}`;
     await product.save();
 
     res.json({ success: true, message: 'Foto berhasil diupload.', data: product });
@@ -43,9 +52,7 @@ router.delete('/:id/delete-image', authorize('owner', 'admin'), validateId, vali
     if (!product) return res.status(404).json({ success: false, message: 'Produk tidak ditemukan.' });
 
     if (product.image) {
-      const fs = require('fs');
-      const filePath = product.image.replace(`${process.env.APP_URL}/`, '');
-      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      removeImageFile(product.image);
       product.image = null;
       await product.save();
     }
