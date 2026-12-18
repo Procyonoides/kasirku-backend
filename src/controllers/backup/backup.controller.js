@@ -3,6 +3,10 @@ const path = require('path');
 const fs = require('fs');
 const archiver = require('archiver');
 const Setting = require('../../models/setting/Setting');
+const { syncInvoiceCounter } = require('../../utils/invoiceCounter');
+
+// Hapus file/folder sementara tanpa melempar error (dipakai di semua jalur keluar restore)
+const cleanup = (...paths) => paths.forEach(p => { try { fs.rmSync(p, { recursive: true, force: true }); } catch { /* abaikan */ } });
 
 // Cari lokasi mongodump / mongorestore, urutannya:
 //  1) path dari file .env (MONGODUMP_PATH / MONGORESTORE_PATH)
@@ -171,28 +175,30 @@ exports.restore = async (req, res, next) => {
         const dbFolder = path.join(extractFolder, dbName);
 
         if (!fs.existsSync(dbFolder)) {
-          fs.rmSync(extractFolder, { recursive: true, force: true });
-          fs.unlinkSync(zipFile);
+          cleanup(extractFolder, zipFile);
           return res.status(400).json({ success: false, message: 'File backup tidak valid.' });
         }
 
         // Jalankan mongorestore
         const restoreCmd = `${MONGORESTORE_PATH} --db ${dbName} --drop "${dbFolder}"`;
 
-        exec(restoreCmd, (error, stdout, stderr) => {
+        exec(restoreCmd, async (error, stdout, stderr) => {
           // Hapus file temp
-          fs.rmSync(extractFolder, { recursive: true, force: true });
-          fs.unlinkSync(zipFile);
+          cleanup(extractFolder, zipFile);
 
           if (error) {
             console.error('mongorestore error:', error);
             return res.status(500).json({ success: false, message: 'Restore gagal: ' + error.message });
           }
 
+          // Nomor invoice berikutnya harus melanjutkan data hasil restore
+          try { await syncInvoiceCounter(); } catch (e) { console.error('sync invoice counter error:', e); }
+
           res.json({ success: true, message: 'Database berhasil direstore.' });
         });
       })
       .on('error', (err) => {
+        cleanup(extractFolder, zipFile); // dulu file zip upload tertinggal di temp-backup
         res.status(500).json({ success: false, message: 'Extract gagal: ' + err.message });
       });
 

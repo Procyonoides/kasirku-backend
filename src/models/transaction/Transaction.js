@@ -1,4 +1,5 @@
 const mongoose = require('mongoose');
+const Counter = require('../counter/Counter');
 
 const transactionItemSchema = new mongoose.Schema({
   product: { type: mongoose.Schema.Types.ObjectId, ref: 'Product', required: true },
@@ -45,22 +46,31 @@ const transactionSchema = new mongoose.Schema({
   cashier: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true }
 }, { timestamps: true });
 
+// Index untuk filter yang sering dipakai (laporan, dashboard, daftar transaksi, hutang)
+transactionSchema.index({ createdAt: -1 });
+transactionSchema.index({ status: 1, createdAt: -1 });
+transactionSchema.index({ status: 1, debtPaidAt: 1 });
+transactionSchema.index({ customer: 1, createdAt: -1 });
+transactionSchema.index({ isDebt: 1, status: 1 });
+
+// Nomor urut invoice tertinggi yang sudah ada di database (dipakai sekali saat server start)
+transactionSchema.statics.maxInvoiceSeq = async function () {
+  const [row] = await this.aggregate([
+    { $match: { invoiceNumber: { $regex: /^INV-\d{8}-\d+$/ } } },
+    { $project: { seq: { $toInt: { $arrayElemAt: [{ $split: ['$invoiceNumber', '-'] }, 2] } } } },
+    { $group: { _id: null, max: { $max: '$seq' } } }
+  ]);
+  return row ? row.max : 0;
+};
+
 transactionSchema.pre('save', async function () {
   if (!this.invoiceNumber) {
-    const now = new Date();
+    // Tanggal menurut WIB, supaya transaksi dini hari tidak bertanggal kemarin
+    const dateStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' }).replace(/-/g, '');
 
-    // Tanggal lokal (bukan UTC), supaya transaksi pagi hari tidak bertanggal kemarin
-    const pad = (n) => String(n).padStart(2, '0');
-    const dateStr = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`;
-
-    // Nomor urut = nomor tertinggi yang sudah ada + 1 (bukan jumlah transaksi),
-    // supaya tidak bentrok setelah ada transaksi yang dihapus permanen
-    const [row] = await mongoose.model('Transaction').aggregate([
-      { $match: { invoiceNumber: { $regex: /^INV-\d{8}-\d+$/ } } },
-      { $project: { seq: { $toInt: { $arrayElemAt: [{ $split: ['$invoiceNumber', '-'] }, 2] } } } },
-      { $group: { _id: null, max: { $max: '$seq' } } }
-    ]);
-    const nextSeq = (row ? row.max : 0) + 1;
+    // Nomor urut dari penghitung atomik: cepat (tidak memindai semua transaksi) dan
+    // dua transaksi bersamaan tidak akan mendapat nomor yang sama.
+    const nextSeq = await Counter.next('invoice', this.$session());
 
     this.invoiceNumber = `INV-${dateStr}-${String(nextSeq).padStart(4, '0')}`;
   }

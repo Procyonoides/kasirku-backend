@@ -11,4 +11,7 @@ const debtPaymentSchema = new mongoose.Schema({
   recordedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true }
 }, { timestamps: true });
 
+debtPaymentSchema.index({ transaction: 1 });
+debtPaymentSchema.index({ createdAt: 1 });
+
 module.exports = mongoose.model('DebtPayment', debtPaymentSchema);

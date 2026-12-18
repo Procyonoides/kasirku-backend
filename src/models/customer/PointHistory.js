@@ -10,4 +10,6 @@ const pointHistorySchema = new mongoose.Schema({
   balanceAfter: { type: Number, default: 0 },
 }, { timestamps: true });
 
+pointHistorySchema.index({ customer: 1, createdAt: -1 });
+
 module.exports = mongoose.model('PointHistory', pointHistorySchema);

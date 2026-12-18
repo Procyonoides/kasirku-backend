@@ -21,4 +21,7 @@ const financeSchema = new mongoose.Schema({
   recordedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true }
 }, { timestamps: true });
 
+financeSchema.index({ date: -1, type: 1 });
+financeSchema.index({ transactionRef: 1 });
+
 module.exports = mongoose.model('Finance', financeSchema);

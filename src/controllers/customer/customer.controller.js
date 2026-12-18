@@ -39,12 +39,17 @@ exports.getDebtReminders = async (req, res, next) => {
     const thresholdDays = parseInt(req.query.days) || 7; // piutang dianggap "perlu ditagih" kalau usianya >= sekian hari
     const debtors = await Customer.find({ isActive: true, currentDebt: { $gt: 0 } }).sort({ currentDebt: -1 });
 
+    // Transaksi hutang tertua per pelanggan sebagai patokan "sejak kapan berhutang" (satu query untuk semua)
+    const oldestRows = debtors.length ? await Transaction.aggregate([
+      { $match: { customer: { $in: debtors.map(c => c._id) }, status: 'hutang' } },
+      { $sort: { createdAt: 1 } },
+      { $group: { _id: '$customer', createdAt: { $first: '$createdAt' }, invoiceNumber: { $first: '$invoiceNumber' } } }
+    ]) : [];
+    const oldestMap = new Map(oldestRows.map(r => [String(r._id), r]));
+
     const results = [];
     for (const c of debtors) {
-      // ambil transaksi hutang tertua milik pelanggan ini sebagai patokan "sejak kapan berhutang"
-      const oldestDebt = await Transaction.findOne({ customer: c._id, status: 'hutang' })
-        .sort({ createdAt: 1 })
-        .select('createdAt invoiceNumber');
+      const oldestDebt = oldestMap.get(String(c._id));
 
       const sinceDate = oldestDebt ? oldestDebt.createdAt : c.lastTransactionAt;
       const daysOutstanding = sinceDate

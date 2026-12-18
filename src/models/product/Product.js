@@ -26,6 +26,9 @@ productSchema.virtual('stockStatus').get(function () {
   return 'aman';
 });
 
+productSchema.index({ isActive: 1, name: 1 });
+productSchema.index({ category: 1 });
+
 productSchema.set('toJSON', { virtuals: true });
 productSchema.set('toObject', { virtuals: true });
 

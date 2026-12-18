@@ -22,6 +22,9 @@ customerSchema.virtual('customerTier').get(function () {
   return 'regular';
 });
 
+customerSchema.index({ isActive: 1, name: 1 });
+customerSchema.index({ currentDebt: -1 });
+
 customerSchema.set('toJSON', { virtuals: true });
 
 module.exports = mongoose.model('Customer', customerSchema);
