@@ -496,6 +496,20 @@ exports.validateId = [
     .isMongoId().withMessage('ID tidak valid')
 ];
 
+exports.validateStockUpdate = [
+  param('id')
+    .isMongoId().withMessage('ID tidak valid'),
+  body('type')
+    .isIn(['tambah', 'kurang']).withMessage('Jenis perubahan stok harus "tambah" atau "kurang"'),
+  body('qty')
+    .isInt({ min: 1 }).withMessage('Jumlah stok harus bilangan bulat minimal 1')
+    .toInt(),
+  body('note')
+    .optional()
+    .trim()
+    .isLength({ max: 200 }).withMessage('Catatan maksimal 200 karakter')
+];
+
 exports.validateQuery = [
   query('page')
     .optional()

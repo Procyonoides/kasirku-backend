@@ -1,5 +1,7 @@
 const Product = require('../../models/product/Product');
 const Transaction = require('../../models/transaction/Transaction');
+const StockMovement = require('../../models/stock/StockMovement');
+const mongoose = require('mongoose');
 
 // Helper function to escape regex special characters
 const escapeRegex = (str) => {
@@ -108,26 +110,76 @@ exports.create = async (req, res, next) => {
 
 exports.update = async (req, res, next) => {
   try {
-    const product = await Product.findByIdAndUpdate(req.params.id, req.body, { new: true, runValidators: true });
+    const before = await Product.findById(req.params.id).select('stock name');
+    if (!before) return res.status(404).json({ success: false, message: 'Produk tidak ditemukan.' });
+
+    const product = await Product.findByIdAndUpdate(req.params.id, req.body, { returnDocument: 'after', runValidators: true });
     if (!product) return res.status(404).json({ success: false, message: 'Produk tidak ditemukan.' });
+
+    // Stok diubah lewat form edit produk: catat sebagai koreksi
+    if (product.stock !== before.stock) {
+      await StockMovement.create({
+        product: product._id,
+        productName: product.name,
+        type: 'koreksi',
+        qty: Math.abs(product.stock - before.stock),
+        stockBefore: before.stock,
+        stockAfter: product.stock,
+        note: 'Diubah lewat form edit produk',
+        user: req.user._id
+      });
+    }
+
     res.json({ success: true, message: 'Produk berhasil diperbarui.', data: product });
   } catch (err) { next(err); }
 };
 
+// Tambah/kurangi stok manual. qty sudah divalidasi bilangan bulat >= 1 (validateStockUpdate).
+// Perubahan dilakukan atomik dan dicatat ke riwayat stok dalam satu transaksi database.
 exports.updateStock = async (req, res, next) => {
   try {
-    const { qty, type } = req.body;
-    const product = await Product.findById(req.params.id);
-    if (!product) return res.status(404).json({ success: false, message: 'Produk tidak ditemukan.' });
+    const { qty, type, note = '' } = req.body;
+    const delta = type === 'tambah' ? qty : -qty;
 
-    if (type === 'tambah') product.stock += qty;
-    else if (type === 'kurang') {
-      if (product.stock < qty) return res.status(400).json({ success: false, message: 'Stok tidak mencukupi.' });
-      product.stock -= qty;
-    }
+    const product = await mongoose.connection.transaction(async (session) => {
+      const filter = { _id: req.params.id, isActive: true };
+      if (type === 'kurang') filter.stock = { $gte: qty }; // tidak boleh sampai minus
 
-    await product.save();
+      const updated = await Product.findOneAndUpdate(filter, { $inc: { stock: delta } }, { session, returnDocument: 'after' });
+      if (!updated) {
+        const exists = await Product.findOne({ _id: req.params.id, isActive: true }).session(session).select('stock');
+        throw Object.assign(
+          new Error(exists ? `Stok tidak mencukupi. Tersisa: ${exists.stock}` : 'Produk tidak ditemukan.'),
+          { statusCode: exists ? 400 : 404 }
+        );
+      }
+
+      await StockMovement.create([{
+        product: updated._id,
+        productName: updated.name,
+        type,
+        qty,
+        stockBefore: updated.stock - delta,
+        stockAfter: updated.stock,
+        note,
+        user: req.user._id
+      }], { session });
+
+      return updated;
+    });
+
     res.json({ success: true, message: 'Stok berhasil diperbarui.', data: product });
+  } catch (err) { next(err); }
+};
+
+// Riwayat perubahan stok manual satu produk (terbaru di atas)
+exports.getStockHistory = async (req, res, next) => {
+  try {
+    const history = await StockMovement.find({ product: req.params.id })
+      .populate('user', 'name')
+      .sort({ createdAt: -1 })
+      .limit(100);
+    res.json({ success: true, data: history });
   } catch (err) { next(err); }
 };
 
