@@ -1,4 +1,5 @@
 const Product = require('../models/product/Product');
+const User = require('../models/user/User');
 const logger = require('../config/logger');
 
 // Migrasi kecil yang aman dijalankan berulang kali saat server start.
@@ -11,6 +12,9 @@ const runMigrations = async () => {
     { updatePipeline: true }
   );
   if (res.modifiedCount) logger.info(`🖼️  ${res.modifiedCount} URL foto produk diubah ke path relatif`);
+
+  // Refresh token lama (satu per user, disimpan polos) diganti sistem sesi per perangkat
+  await User.updateMany({ refreshToken: { $exists: true } }, { $unset: { refreshToken: 1 } });
 };
 
 module.exports = { runMigrations };

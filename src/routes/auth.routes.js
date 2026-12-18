@@ -7,7 +7,7 @@ const { validateLogin, validateRegister, validateChangePassword, validate } = re
 router.post('/login', validateLogin, validate, authController.login);
 router.post('/register', validateRegister, validate, authController.register);
 router.post('/refresh-token', authController.refreshToken);
-router.post('/logout', authenticate, authController.logout);
+router.post('/logout', authController.logout);
 router.get('/me', authenticate, authController.getMe);
 router.put('/change-password', authenticate, validateChangePassword, validate, authController.changePassword);
 router.put('/update-profile', authenticate, authController.updateProfile);

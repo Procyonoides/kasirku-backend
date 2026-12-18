@@ -1,24 +1,22 @@
 const jwt = require('jsonwebtoken');
 const User = require('../../models/user/User');
 
-const generateToken = (id) => jwt.sign({ id }, process.env.JWT_SECRET, { expiresIn: process.env.JWT_EXPIRES_IN });
-const generateRefresh = (id) => jwt.sign({ id }, process.env.JWT_REFRESH_SECRET, { expiresIn: process.env.JWT_REFRESH_EXPIRES_IN });
+const { hashToken, signAccess, signRefresh, startSession, ROTATION_GRACE_MS } = require('../../utils/session');
+
+const invalidRefresh = (res) => res.status(401).json({ success: false, message: 'Sesi sudah berakhir. Silakan login kembali.' });
 
 exports.login = async (req, res, next) => {
   try {
     const { username, password } = req.body;
     if (!username || !password) return res.status(400).json({ success: false, message: 'Username dan password wajib diisi.' });
 
-    const user = await User.findOne({ username }).select('+password');
+    const user = await User.findOne({ username }).select('+password +sessions');
     if (!user || !(await user.comparePassword(password))) {
       return res.status(401).json({ success: false, message: 'Username atau password salah.' });
     }
     if (!user.isActive) return res.status(403).json({ success: false, message: 'Akun tidak aktif.' });
 
-    const token = generateToken(user._id);
-    const refreshToken = generateRefresh(user._id);
-
-    user.refreshToken = refreshToken;
+    const { token, refreshToken } = startSession(user, req.get('user-agent'));
     user.lastLogin = new Date();
     await user.save({ validateBeforeSave: false });
 
@@ -42,33 +40,70 @@ exports.register = async (req, res, next) => {
       return res.status(403).json({ success: false, message: 'Pendaftaran ditutup. Minta owner membuatkan akun lewat menu Users.' });
     }
 
-    const user = await User.create({ name, username, password, role: 'owner' });
-    const token = generateToken(user._id);
+    const user = new User({ name, username, password, role: 'owner' });
+    const { token, refreshToken } = startSession(user, req.get('user-agent'));
+    await user.save();
 
-    res.status(201).json({ success: true, message: 'Akun berhasil dibuat.', data: { token, user } });
+    res.status(201).json({ success: true, message: 'Akun berhasil dibuat.', data: { token, refreshToken, user } });
   } catch (err) { next(err); }
 };
 
+// Refresh token dirotasi: setiap dipakai, token lama diganti token baru.
+// Token lama masih diterima 60 detik (ROTATION_GRACE_MS) (dua tab yang refresh bersamaan) dan
+// hanya mendapat access token baru. Token lama yang dipakai setelah itu dianggap bocor -> sesi dicabut.
 exports.refreshToken = async (req, res, next) => {
   try {
-    const { refreshToken } = req.body;
-    if (!refreshToken) return res.status(401).json({ success: false, message: 'Refresh token diperlukan.' });
+    const { refreshToken } = req.body || {};
+    if (!refreshToken || typeof refreshToken !== 'string') return invalidRefresh(res);
 
-    const decoded = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET);
-    const user = await User.findById(decoded.id);
+    let decoded;
+    try { decoded = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET); }
+    catch { return invalidRefresh(res); }
+    if (!decoded.sid) return invalidRefresh(res);
 
-    if (!user || user.refreshToken !== refreshToken) {
-      return res.status(401).json({ success: false, message: 'Refresh token tidak valid.' });
+    const oldHash = hashToken(refreshToken);
+    const next_ = signRefresh(decoded.id, decoded.sid);
+
+    // Rotasi atomik: hanya berhasil kalau token ini masih token terbaru sesi tersebut
+    const rotated = await User.findOneAndUpdate(
+      { _id: decoded.id, isActive: true, sessions: { $elemMatch: { sid: decoded.sid, tokenHash: oldHash } } },
+      { $set: {
+          'sessions.$.tokenHash': next_.hash, 'sessions.$.prevHash': oldHash,
+          'sessions.$.rotatedAt': new Date(), 'sessions.$.expiresAt': next_.expiresAt } },
+      { returnDocument: 'after' }
+    );
+    if (rotated) {
+      return res.json({ success: true, data: { token: signAccess(rotated._id, decoded.sid), refreshToken: next_.token } });
     }
 
-    const token = generateToken(user._id);
-    res.json({ success: true, data: { token } });
+    const user = await User.findOne({ _id: decoded.id, isActive: true }).select('+sessions');
+    const session = user?.sessions.find(s => s.sid === decoded.sid);
+    if (!session) return invalidRefresh(res);
+
+    if (session.prevHash === oldHash && session.rotatedAt && Date.now() - session.rotatedAt.getTime() < ROTATION_GRACE_MS) {
+      // Tab lain baru saja merotasi; refresh token barunya sudah ada di localStorage bersama
+      return res.json({ success: true, data: { token: signAccess(user._id, decoded.sid) } });
+    }
+
+    // Token lama dipakai ulang di luar masa tenggang: cabut sesi ini
+    await User.updateOne({ _id: user._id }, { $pull: { sessions: { sid: decoded.sid } } });
+    return invalidRefresh(res);
   } catch (err) { next(err); }
 };
 
+// Tidak butuh access token yang masih berlaku: cukup refresh token (atau access token) milik sesi ini.
 exports.logout = async (req, res, next) => {
   try {
-    await User.findByIdAndUpdate(req.user._id, { refreshToken: null });
+    let id, sid;
+    const { refreshToken } = req.body || {};
+    if (typeof refreshToken === 'string' && refreshToken) {
+      try { ({ id, sid } = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET, { ignoreExpiration: true })); } catch { /* abaikan */ }
+    }
+    const authHeader = req.headers.authorization;
+    if (!sid && authHeader?.startsWith('Bearer ')) {
+      try { ({ id, sid } = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET, { ignoreExpiration: true })); } catch { /* abaikan */ }
+    }
+    if (id && sid) await User.updateOne({ _id: id }, { $pull: { sessions: { sid } } });
     res.json({ success: true, message: 'Logout berhasil.' });
   } catch (err) { next(err); }
 };
@@ -94,7 +129,9 @@ exports.changePassword = async (req, res, next) => {
 
     user.password = newPassword;
     await user.save();
-    res.json({ success: true, message: 'Password berhasil diubah.' });
+    // Keluarkan semua perangkat lain; sesi yang sedang dipakai tetap berjalan
+    await User.updateOne({ _id: user._id }, { $pull: { sessions: { sid: { $ne: req.sessionId } } } });
+    res.json({ success: true, message: 'Password berhasil diubah. Perangkat lain sudah dikeluarkan.' });
   } catch (err) { next(err); }
 };
 
@@ -104,7 +141,7 @@ exports.updateProfile = async (req, res, next) => {
     const user = await User.findByIdAndUpdate(
       req.user._id,
       { name, username },
-      { new: true, runValidators: true }
+      { returnDocument: 'after', runValidators: true }
     );
     res.json({ success: true, message: 'Profil berhasil diperbarui.', data: user });
   } catch (err) { next(err); }

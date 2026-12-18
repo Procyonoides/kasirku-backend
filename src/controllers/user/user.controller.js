@@ -68,6 +68,7 @@ exports.resetPassword = async (req, res, next) => {
     }
 
     user.password = newPassword;
+    user.sessions = [];   // semua perangkat user ini harus login ulang dengan password baru
     await user.save();
     
     // Log audit trail
@@ -84,6 +85,7 @@ exports.toggleActive = async (req, res, next) => {
     if (user.role === 'owner') return res.status(400).json({ success: false, message: 'Owner tidak bisa dinonaktifkan.' });
 
     user.isActive = !user.isActive;
+    if (!user.isActive) user.sessions = [];
     await user.save({ validateBeforeSave: false });
     res.json({ success: true, message: `User ${user.isActive ? 'diaktifkan' : 'dinonaktifkan'}.`, data: user });
   } catch (err) { next(err); }

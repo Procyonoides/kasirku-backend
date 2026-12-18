@@ -9,7 +9,21 @@ const userSchema = new mongoose.Schema({
   avatar: { type: String, default: null },
   isActive: { type: Boolean, default: true },
   lastLogin: { type: Date, default: null },
-  refreshToken: { type: String, default: null }
+  // Satu entri per perangkat yang login. Refresh token hanya disimpan sebagai hash SHA-256.
+  sessions: {
+    type: [{
+      _id: false,
+      sid: { type: String, required: true },
+      tokenHash: { type: String, required: true },
+      prevHash: { type: String, default: null },   // token sebelum rotasi terakhir (masa tenggang)
+      rotatedAt: { type: Date, default: null },
+      userAgent: { type: String, default: '' },
+      createdAt: { type: Date, default: Date.now },
+      expiresAt: { type: Date, required: true }
+    }],
+    default: [],
+    select: false
+  }
 }, { timestamps: true });
 
 userSchema.pre('save', async function () {
@@ -25,6 +39,7 @@ userSchema.methods.toJSON = function () {
   const obj = this.toObject();
   delete obj.password;
   delete obj.refreshToken;
+  delete obj.sessions;
   return obj;
 };
 
