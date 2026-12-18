@@ -7,7 +7,8 @@
     "start": "node src/server.js",
     "dev": "nodemon src/server.js",
     "seed": "node src/utils/seeder.js",
-    "migrate:units": "node src/utils/migrateUnits.js"
+    "migrate:units": "node src/utils/migrateUnits.js",
+    "test:e2e": "node tests/e2e.test.js"
   },
   "keywords": [],
   "author": "",
